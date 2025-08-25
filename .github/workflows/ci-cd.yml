@@ -7,7 +7,6 @@ on:
     branches: [ main ]
 
 env:
-  ECR_REGISTRY: ${{ secrets.ECR_REGISTRY }}
   ECR_REPOSITORY: ai-web-app
   IMAGE_TAG: ${{ github.sha }}
 
@@ -25,7 +24,7 @@ jobs:
           pip install -r app/requirements.txt
           pytest -q
 
-  build_and_push:
+  build_and_scan:
     needs: test
     runs-on: ubuntu-latest
     permissions:
@@ -41,16 +40,28 @@ jobs:
       - name: Login to Amazon ECR
         id: ecr_login
         uses: aws-actions/amazon-ecr-login@v1
-      - name: Build, tag, and push image to ECR
+      - name: Build Docker image
         run: |
-          IMAGE=${{ env.ECR_REGISTRY }}/${{ env.ECR_REPOSITORY }}:${{ env.IMAGE_TAG }}
+          IMAGE=${{ steps.ecr_login.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ env.IMAGE_TAG }}
+          echo "IMAGE=$IMAGE" >> $GITHUB_ENV
           docker build -t $IMAGE .
-          docker push $IMAGE
-        env:
-          DOCKER_BUILDKIT: 1
+      - name: Install Trivy
+        uses: aquasecurity/trivy-action@v0.18.0
+        with:
+          scan-type: 'image'
+          image-ref: ${{ env.IMAGE }}
+          format: 'json'
+          output: 'trivy-report.json'
+          exit-code: '1'
+          severity: 'CRITICAL,HIGH'
+      - name: Upload Trivy report
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-report
+          path: trivy-report.json
 
-  deploy:
-    needs: build_and_push
+  push_and_deploy:
+    needs: build_and_scan
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -59,16 +70,18 @@ jobs:
         with:
           aws-region: ${{ secrets.AWS_REGION }}
           role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
-      - name: Install kubectl
-        uses: azure/setup-kubectl@v3
-        with:
-          version: '1.29.0'
-      - name: Update kubeconfig
+      - name: Login to Amazon ECR
+        id: ecr_login2
+        uses: aws-actions/amazon-ecr-login@v1
+      - name: Push to ECR
         run: |
-          aws eks update-kubeconfig --region ${{ secrets.AWS_REGION }} --name ${{ secrets.EKS_CLUSTER_NAME }}
+          IMAGE=${{ steps.ecr_login2.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ env.IMAGE_TAG }}
+          docker push $IMAGE
       - name: Deploy to EKS
         run: |
+          aws eks update-kubeconfig --region ${{ secrets.AWS_REGION }} --name ${{ secrets.EKS_CLUSTER_NAME }}
           kubectl apply -f k8s/namespace.yaml
-          kubectl set image -n ai-prod deployment/ai-web ai-web=${{ env.ECR_REGISTRY }}/${{ env.ECR_REPOSITORY }}:${{ env.IMAGE_TAG }} --record || kubectl apply -f k8s/deployment.yaml -n ai-prod
+          kubectl set image -n ai-prod deployment/ai-web ai-web=${{ steps.ecr_login2.outputs.registry }}/${{ env.ECR_REPOSITORY }}:${{ env.IMAGE_TAG }} --record || kubectl apply -f k8s/deployment.yaml -n ai-prod
           kubectl apply -f k8s/service-lb.yaml -n ai-prod
+          kubectl apply -f k8s/configmap.yaml -n ai-prod
           kubectl apply -f k8s/hpa.yaml -n ai-prod

@@ -3,10 +3,6 @@ kind: Service
 metadata:
   name: ai-web-lb
   namespace: ai-prod
-  annotations:
-    # Optional: choose load balancer type. Remove if default is fine.
-    # service.beta.kubernetes.io/aws-load-balancer-type: "nlb" 
-    # service.beta.kubernetes.io/aws-load-balancer-internal: "0.0.0.0/0"
 spec:
   type: LoadBalancer
   ports:
